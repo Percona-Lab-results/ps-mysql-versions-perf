@@ -27,6 +27,7 @@
 #   --runs=<n>           - (Optional) Number of runs per iteration (default: 1)
 #   --run-start=<n>      - (Optional) Start run number (default: 1); each run prepends
 #                          "run<N>_" to the results file names
+#   --log-dir=<path>     - (Optional) Results base directory (default: ./benchmark_logs[_binlog|_read_only])
 #   --datadir=<path>     - (Optional) Base directory for MySQL data directories; must be
 #                          on NVMe storage (default: /home/bogdan.degtyariov/servers/data)
 #
@@ -121,6 +122,7 @@ for arg in "$@"; do
     case "$arg" in
         --server-dir=*)  SERVER_DIR="${arg#*=}" ;;
         --datadir=*)     DATADIR_BASE="${arg#*=}" ;;
+        --log-dir=*)     LOG_DIR_OVERRIDE="${arg#*=}" ;;
         --read-only)     IS_READ_ONLY="1" ;;
         --read-only=*)   IS_READ_ONLY=$(parse_bool "${arg#*=}") || exit 1 ;;
         --binlog)        ENABLE_BINLOG="1" ;;
@@ -190,10 +192,30 @@ fi
 # Pin CPU frequency for stable benchmark results
 sudo cpupower frequency-set -g performance -d "${CPU_FREQ_MHZ}MHz" -u "${CPU_FREQ_MHZ}MHz" > /dev/null
 
+# Disable all CPU idle states (POLL, C1, C1E, C6...) on every CPU so idle CPUs poll.
+# The sysfs setting does not survive a reboot, so enforce and verify it on every run.
+CPUIDLE_FILES=(/sys/devices/system/cpu/cpu*/cpuidle/state*/disable)
+if [ ! -e "${CPUIDLE_FILES[0]}" ]; then
+    echo "ERROR: no cpuidle state files found; cannot verify idle states are disabled" >&2
+    exit 1
+fi
+CPUIDLE_ENABLED=$(cat "${CPUIDLE_FILES[@]}" | grep -c '^0$')
+if [ "$CPUIDLE_ENABLED" -gt 0 ]; then
+    echo "CPU idle states: ${CPUIDLE_ENABLED} of ${#CPUIDLE_FILES[@]} enabled, disabling all..."
+    for f in "${CPUIDLE_FILES[@]}"; do echo 1 | sudo tee "$f" > /dev/null; done
+    CPUIDLE_ENABLED=$(cat "${CPUIDLE_FILES[@]}" | grep -c '^0$')
+    if [ "$CPUIDLE_ENABLED" -gt 0 ]; then
+        echo "ERROR: ${CPUIDLE_ENABLED} CPU idle states are still enabled after disabling" >&2
+        exit 1
+    fi
+fi
+CPUIDLE_SUMMARY="all ${#CPUIDLE_FILES[@]} disabled ($(cat /sys/devices/system/cpu/cpu0/cpuidle/state*/name | tr '\n' ' ' | sed 's/ $//'))"
+
 echo "============= Running benchmarks for ${DBMS_NAME}:${DBMS_VER} ============="
 echo "Server dir:  $SERVER_DIR"
 echo "Datadir:     $DATADIR_BASE (NVMe disk: $NVME_DISK)"
 echo "CPU freq:    ${CPU_FREQ_MHZ} MHz"
+echo "CPU idle:    ${CPUIDLE_SUMMARY}"
 echo "Thread pool: $([ "$ENABLE_THREAD_POOL" -eq 1 ] && echo "ENABLED" || echo "DISABLED")"
 
 MYSQLD="${SERVER_DIR}/bin/mysqld"
@@ -326,6 +348,9 @@ elif [[ "$ENABLE_BINLOG" == "1" ]]; then
     BENCH_DIR="./benchmark_logs_binlog"
 else
     BENCH_DIR="./benchmark_logs"
+fi
+if [[ -n "$LOG_DIR_OVERRIDE" ]]; then
+    BENCH_DIR="${LOG_DIR_OVERRIDE%/}"
 fi
 
 echo "Removing old config if exists: $CONFIG_PATH"
